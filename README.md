@@ -19,3 +19,5 @@ Niente Gradle:
 
 L'APK è firmato con `~/.android/amule-remote.keystore`: **tienine una copia**,
 senza la stessa chiave gli aggiornamenti non si installano sopra la versione esistente.
+La password del keystore non è nella repo: `build.sh` la legge da `$AMULE_KS_PASS`
+oppure da `~/.android/amule-remote.keystore.pass` (salva anche questo file insieme al keystore).
