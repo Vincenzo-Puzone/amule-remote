@@ -27,6 +27,8 @@ import java.nio.charset.StandardCharsets;
 public class LiveService extends Service {
 
     static final String CHANNEL = "servizio";
+    /** Sent by the notification's delete intent: the user swiped it away (Android 14+). */
+    private static final String ACTION_REPOST = "it.vincenzo.amuleremote.REPOST";
     private static final int NOTIF_ID = 1;
     private static final String TAG = "AmuleApi";
 
@@ -59,11 +61,20 @@ public class LiveService extends Service {
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        Notification n = buildNotification("Connessione ad aMule…");
+        // Always (re)post the ongoing notification with the current state: on Android 14+
+        // the user can swipe it away while the service keeps running, and startForeground
+        // on an already-foreground service does not bring it back by itself.
+        String text = lastText != null ? lastText : "Connessione ad aMule…";
+        lastText = text;
+        Notification n = buildNotification(text);
         if (Build.VERSION.SDK_INT >= 34)
             startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         else
             startForeground(NOTIF_ID, n);
+        try {
+            getSystemService(NotificationManager.class).notify(NOTIF_ID, n);
+        } catch (SecurityException ignored) { }
+        if (intent != null && ACTION_REPOST.equals(intent.getAction())) return START_STICKY;
         if (!configured(this)) { stopSelf(); return START_NOT_STICKY; }
         if (worker == null || !worker.isAlive()) {
             running = true;
@@ -173,7 +184,10 @@ public class LiveService extends Service {
          .setContentText(text)
          .setOngoing(true)
          .setShowWhen(false)
-         .setContentIntent(pi);
+         .setContentIntent(pi)
+         .setDeleteIntent(PendingIntent.getService(this, 2,
+                 new Intent(this, LiveService.class).setAction(ACTION_REPOST),
+                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
         if (Build.VERSION.SDK_INT < 26) b.setPriority(Notification.PRIORITY_MIN);
         return b.build();
     }
