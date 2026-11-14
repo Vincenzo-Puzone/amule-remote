@@ -84,6 +84,9 @@ public class MainActivity extends Activity {
     private long searchId = 0;
     private long searchStarted = 0;
     private boolean srBusy = false;
+    /** Body of the last eD2k search, to repeat it on another server if it came back empty. */
+    private JSONObject searchBody = null;
+    private boolean searchRetried = false;
 
     // status
     private TextView statusDetail;
@@ -674,7 +677,7 @@ public class MainActivity extends Activity {
         row.addView(q, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         Spinner type = new Spinner(this);
         ArrayAdapter<String> ta = new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
-                new String[]{"Globale", "Locale", "Kad"});
+                new String[]{"Tutto", "Globale", "Locale", "Kad"});
         type.setAdapter(ta);
         row.addView(type);
         box.addView(row);
@@ -705,7 +708,7 @@ public class MainActivity extends Activity {
         lv.setOnItemClickListener((p, v, pos, id) -> resultActions(results.get(pos)));
         box.addView(lv, lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
-        final String[] tvals = {"global", "local", "kad"};
+        final String[] tvals = {"all", "global", "local", "kad"};
         View.OnClickListener start = v -> {
             String query = q.getText().toString().trim();
             if (query.isEmpty()) return;
@@ -721,6 +724,8 @@ public class MainActivity extends Activity {
                 String ft = fvals[ftype.getSelectedItemPosition()];
                 if (!ft.isEmpty()) body.put("file_type", ft);
             } catch (Exception ignored) { }
+            searchBody = "kad".equals(tvals[type.getSelectedItemPosition()]) ? null : body;
+            searchRetried = false;
             bg(() -> {
                 if (old != 0) try { api.delete("search/" + old, null); } catch (Exception ignored) { }
                 return api.post("search", body);
@@ -767,11 +772,68 @@ public class MainActivity extends Activity {
             JSONObject pr = r.optJSONObject("progress");
             String state = pr == null ? "" : ("running".equals(pr.optString("state"))
                     ? "in corso " + pr.optInt("percent") + "%" : "terminata");
+            if (list.isEmpty() && pr != null && !"running".equals(pr.optString("state"))
+                    && searchBody != null && !searchRetried) {
+                retryOnOtherServer();
+                return;
+            }
             int total = r.optInt("total", list.size());
             if (total > list.size()) state += " (" + total + " totali)";
             searchInfo.setText(list.size() + " risultati" + (state.isEmpty() ? " · " + secs + " s" : " · " + state)
                     + " — tocca un risultato per scaricarlo");
         }, e -> { srBusy = false; searchInfo.setText("Errore: " + e.getMessage()); });
+    }
+
+    /**
+     * An eD2k search that ends with no results usually means the server has stopped answering
+     * searches on a connection that has been up for hours, while aMule still reports it as
+     * connected. Switch to another server (as one would do by hand) and repeat the search once.
+     */
+    private void retryOnOtherServer() {
+        searchRetried = true;
+        final long old = searchId;
+        final JSONObject body = searchBody;
+        searchId = 0;
+        searchInfo.setText("Nessun risultato: cambio server e riprovo…");
+        bg(() -> {
+            try { api.delete("search/" + old, null); } catch (Exception ignored) { }
+            JSONObject e = api.get("status").optJSONObject("ed2k");
+            String curIp = e == null ? "" : ipv4(e.optString("server_ip"));
+            int curPort = e == null ? 0 : e.optInt("server_port");
+            JSONArray a = api.get("servers?limit=" + LIMIT_ALL).optJSONArray("servers");
+            JSONObject best = null;
+            if (a != null) for (int i = 0; i < a.length(); i++) {
+                JSONObject s = a.optJSONObject(i);
+                if (s == null) continue;
+                if (ipv4(s.optString("address")).equals(curIp) && s.optInt("port") == curPort) continue;
+                if (best == null
+                        || (s.optInt("failed_count") == 0) && best.optInt("failed_count") > 0
+                        || (s.optInt("failed_count") == 0) == (best.optInt("failed_count") == 0)
+                           && s.optLong("user_count") > best.optLong("user_count"))
+                    best = s;
+            }
+            if (best == null) throw new Exception("nessun altro server in elenco");
+            api.post("servers/" + best.optLong("ecid") + "/connect", null);
+            long until = System.currentTimeMillis() + 40000;
+            while (true) {
+                Thread.sleep(1500);
+                JSONObject st = api.get("status").optJSONObject("ed2k");
+                if (st != null && "connected".equals(st.optString("state"))
+                        && !(ipv4(st.optString("server_ip")).equals(curIp) && st.optInt("server_port") == curPort))
+                    break;
+                if (System.currentTimeMillis() > until) throw new Exception("il nuovo server non risponde");
+            }
+            return api.post("search", body);
+        }, r -> {
+            if (searchBody != body) return; // a new search was started meanwhile
+            searchId = r.optLong("search_id");
+            searchStarted = System.currentTimeMillis();
+            searchInfo.setText("Ricerca in corso sul nuovo server…");
+            refreshResults();
+        }, ex -> {
+            if (searchBody != body) return;
+            searchInfo.setText("0 risultati · cambio server non riuscito: " + ex.getMessage());
+        });
     }
 
     private static String fileTypeLabel(String t) {
