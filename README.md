@@ -1,19 +1,13 @@
-# eMule-Qt (ex aMule Remote)
+# aMule Remote
 
-App Android per comandare eMule-Qt tramite la sua API REST (`/api/v1`, porta 4711) con
-avvisi in tempo reale dallo stream di eventi (`/api/v1/events?topics=downloads`).
-Sostituisce la vecchia versione per aMule/amuleapi: stesso package e stessa firma.
+App Android per comandare aMule 3.2 tramite `amuleapi` (REST + eventi in tempo reale).
 
-- Accesso: indirizzo + chiave API fissa (`apiKey` in `preferences.yml`, sezione `webserver:`),
-  inviata in `X-Api-Key`; niente login
-- Download: lista, pausa/ferma/riprendi, priorità, annulla, pulisci completati, copia link ed2k,
-  giudizio anti-fake di eMule-Qt
-- Link: ed2k file → download, magnet → torrent, ed2k server/serverlist → server
-- Cerca: automatica/server/globale/Kad, filtro per tipo, giudizio sui risultati, scarica
-- Server: elenco eD2k, connetti, aggiungi/rimuovi, connetti al migliore
-- Stato: eD2k/Kad (nodi, utenti, file), velocità, code, connetti/disconnetti
+- Download: lista, pausa/riprendi, priorità, annulla/elimina, aggiungi link ed2k/magnet, pulisci completati
+- Cerca: globale/locale/Kad, filtro per tipo, scarica risultati
+- Server: elenco server eD2k, connetti, priorità, statico, aggiungi/rimuovi
+- Stato: eD2k/Kad (nodi, utenti, file), velocità, connetti/disconnetti
 - Notifiche di download completato: in tempo reale (servizio in primo piano) o ogni 15 minuti
-- Indirizzi: IP (http, porta 4711), nomi `.ts.net` o domini propri (https, porta 443)
+- Indirizzi: IP (http, porta 4713), nomi `.ts.net` o domini propri (https, porta 443)
 
 ## Compilare
 

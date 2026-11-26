@@ -46,6 +46,7 @@ import java.util.regex.Pattern;
 
 public class MainActivity extends Activity {
 
+    private static final long LIMIT_ALL = 1000000000L;
     private static final int C_BG = 0xFF14181F, C_BAR = 0xFF1C222B, C_ACCENT = 0xFF3D8BE8,
             C_DIM = 0xFF9AA4B2, C_OK = 0xFF3CB371, C_WARN = 0xFFE0A030, C_BAD = 0xFFE05050;
 
@@ -83,6 +84,9 @@ public class MainActivity extends Activity {
     private long searchId = 0;
     private long searchStarted = 0;
     private boolean srBusy = false;
+    /** Body of the last eD2k search, to repeat it on another server if it came back empty. */
+    private JSONObject searchBody = null;
+    private boolean searchRetried = false;
 
     // status
     private TextView statusDetail;
@@ -96,7 +100,7 @@ public class MainActivity extends Activity {
             if (!resumed || !mainShown) return;
             refreshStatus();
             if (tab == 0) refreshDownloads();
-            if (tab == 1 && searchId != 0 && searchId != finishedSearch) refreshResults();
+            if (tab == 1 && searchId != 0) refreshResults();
             if (tab == 2) refreshServers();
             ui.postDelayed(this, 3000);
         }
@@ -109,11 +113,11 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("amule", MODE_PRIVATE);
         getWindow().getDecorView().setBackgroundColor(C_BG);
         collectLinks(getIntent());
-        String url = prefs.getString("url", ""), key = prefs.getString("apikey", "");
-        if (!url.isEmpty() && !key.isEmpty()) {
-            api.configure(url, key);
+        String url = prefs.getString("url", ""), pw = prefs.getString("password", "");
+        if (!url.isEmpty() && !pw.isEmpty()) {
+            api.configure(url, pw);
             showMain();
-            flushPendingLinks();
+            bg(() -> { api.login(); return null; }, r -> flushPendingLinks(), this::toastErr);
         } else {
             showLogin(null);
         }
@@ -167,8 +171,8 @@ public class MainActivity extends Activity {
             m = "Impossibile raggiungere " + api.getBase() + "\n(" + e.getClass().getSimpleName() + ")";
         else if (e instanceof Api.ApiException) {
             Api.ApiException a = (Api.ApiException) e;
-            if (a.status == 401) m = "Chiave API errata";
-            else if (a.status == 429) m = "Troppe richieste: riprova tra poco";
+            if ("invalid_credentials".equals(a.code)) m = "Password errata";
+            else if ("rate_limited".equals(a.code)) m = "Troppi tentativi: riprova tra qualche minuto";
             else if (a.status == 403) m = "Operazione non permessa (" + a.getMessage() + ")";
         }
         toast(m == null ? e.toString() : m);
@@ -276,24 +280,21 @@ public class MainActivity extends Activity {
         LinearLayout box = vbox(24);
         sv.addView(box);
 
-        TextView title = text("eMule-Qt", 28, Color.WHITE);
+        TextView title = text("aMule Remote", 28, Color.WHITE);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         box.addView(title);
-        box.addView(text("Comanda eMule-Qt tramite la sua API REST", 14, C_DIM));
+        box.addView(text("Comanda aMule tramite amuleapi (REST)", 14, C_DIM));
 
         View sp = new View(this);
         box.addView(sp, lp(1, dp(24), 0));
 
         box.addView(text("Indirizzo del PC (IP:porta o nome .ts.net)", 14, C_DIM));
-        EditText url = input("es. 192.168.1.46:4711", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        String saved = prefs.getString("url", "");
-        // Coming from the aMule version (password saved, no key): that address no longer works.
-        boolean old = prefs.contains("password") || saved.endsWith(":4713") || saved.contains("pve-amule");
-        url.setText(old ? "192.168.1.46:4711" : saved);
+        EditText url = input("es. 192.168.1.121:4713", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        url.setText(prefs.getString("url", ""));
         box.addView(url);
 
-        box.addView(text("Chiave API (apiKey di eMule-Qt)", 14, C_DIM));
-        EditText pw = input("chiave", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        box.addView(text("Password (admin o guest di amuleapi)", 14, C_DIM));
+        EditText pw = input("password", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         pw.setImeOptions(EditorInfo.IME_ACTION_DONE);
         box.addView(pw);
 
@@ -304,12 +305,11 @@ public class MainActivity extends Activity {
         box.addView(go, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
         View.OnClickListener doLogin = v -> {
             String u = url.getText().toString().trim(), p = pw.getText().toString();
-            String p2 = p.trim();
-            if (u.isEmpty() || p2.isEmpty()) { err.setText("Inserisci indirizzo e chiave API"); return; }
+            if (u.isEmpty() || p.isEmpty()) { err.setText("Inserisci indirizzo e password"); return; }
             go.setEnabled(false);
             err.setText("");
-            bg(() -> api.connectAny(u, p2), r -> {
-                prefs.edit().putString("url", api.getBase()).putString("apikey", p2).remove("password").apply();
+            bg(() -> api.loginAny(u, p), r -> {
+                prefs.edit().putString("url", api.getBase()).putString("password", p).apply();
                 showMain();
                 flushPendingLinks();
                 ui.removeCallbacks(tick);
@@ -327,8 +327,11 @@ public class MainActivity extends Activity {
         });
 
         TextView help = text(
-                "\nLa chiave è apiKey nella sezione webserver: di preferences.yml di eMule-Qt " +
-                "(o Opzioni → Interfaccia web). L'API REST deve essere attiva (restApiEnabled).\n\n" +
+                "\nSul PC, in ~/.aMule/amuleapi.conf imposta:\n" +
+                "  [Server]\n  BindAddress=0.0.0.0\n\n" +
+                "poi riavvia aMule. La password si imposta con:\n" +
+                "  amuleapi --set-admin-pass-stdin\n" +
+                "oppure da aMule → Preferenze → Controllo remoto.\n\n" +
                 "Puoi anche aprire i link ed2k:// e magnet: dal browser con quest'app per aggiungerli subito.",
                 13, C_DIM);
         help.setTypeface(Typeface.MONOSPACE);
@@ -412,7 +415,7 @@ public class MainActivity extends Activity {
         bar.addView(button("+ Aggiungi link", v -> addLinkDialog()), lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         bar.addView(button("Pulisci completati", v -> new AlertDialog.Builder(this)
                 .setMessage("Rimuovere dalla lista i download completati? (i file restano su disco)")
-                .setPositiveButton("Pulisci", (d, w) -> bg(() -> api.post("downloads/clear-completed", new JSONObject()),
+                .setPositiveButton("Pulisci", (d, w) -> bg(() -> api.post("downloads_clear_completed", null),
                         r -> refreshDownloads(), this::toastErr))
                 .setNegativeButton("Annulla", null).show()), lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         box.addView(bar);
@@ -434,14 +437,15 @@ public class MainActivity extends Activity {
     private void refreshDownloads() {
         if (dlBusy || !mainShown) return;
         dlBusy = true;
-        bg(() -> api.listAll("downloads", ""), a -> {
+        bg(() -> api.get("downloads?status=all&limit=" + LIMIT_ALL), r -> {
             dlBusy = false;
+            JSONArray a = r.optJSONArray("downloads");
             DownloadWatcher.check(this, a);
             List<JSONObject> list = new ArrayList<>();
-            for (int i = 0; i < a.length(); i++) list.add(a.optJSONObject(i));
+            if (a != null) for (int i = 0; i < a.length(); i++) list.add(a.optJSONObject(i));
             Collections.sort(list, (x, y) -> {
-                int c = Integer.compare(statusRank(dlState(x)), statusRank(dlState(y)));
-                return c != 0 ? c : x.optString("fileName").compareToIgnoreCase(y.optString("fileName"));
+                int c = Integer.compare(statusRank(x.optString("status")), statusRank(y.optString("status")));
+                return c != 0 ? c : x.optString("name").compareToIgnoreCase(y.optString("name"));
             });
             downloads.clear();
             downloads.addAll(list);
@@ -450,23 +454,13 @@ public class MainActivity extends Activity {
         }, e -> { dlBusy = false; statusBar.setText("Errore: " + e.getMessage()); statusBar.setTextColor(C_BAD); });
     }
 
-    /** Status of a download, with "stopped" and "downloading"/"waiting" told apart. */
-    private static String dlState(JSONObject d) {
-        String s = d.optString("status");
-        if (d.optBoolean("isStopped") && !"complete".equals(s)) return "stopped";
-        if (d.optBoolean("isPaused") && !"complete".equals(s)) return "paused";
-        if ("ready".equals(s) || "empty".equals(s))
-            return d.optLong("datarate") > 0 || d.optInt("transferringSrcCount") > 0 ? "downloading" : "waiting";
-        return s;
-    }
-
     private static int statusRank(String s) {
         switch (s) {
             case "downloading": return 0;
-            case "waiting": case "hashing": case "waitingforhash": case "completing": return 1;
+            case "waiting": case "hashing": case "allocating": return 1;
             case "paused": return 2;
             case "stopped": return 3;
-            case "complete": return 5;
+            case "completed": return 5;
             default: return 4;
         }
     }
@@ -477,12 +471,12 @@ public class MainActivity extends Activity {
             case "waiting": return "In attesa";
             case "paused": return "In pausa";
             case "stopped": return "Fermato";
-            case "complete": return "Completato";
+            case "completed": return "Completato";
             case "hashing": return "Verifica hash";
-            case "waitingforhash": return "In attesa di verifica";
+            case "allocating": return "Allocazione";
             case "completing": return "Completamento";
-            case "error": return "Errore";
-            case "insufficient": return "Disco pieno";
+            case "erroneous": return "Errore";
+            case "insufficient_disk": return "Disco pieno";
             default: return s;
         }
     }
@@ -490,9 +484,9 @@ public class MainActivity extends Activity {
     private static int statusColor(String s) {
         switch (s) {
             case "downloading": return C_OK;
-            case "complete": return C_ACCENT;
-            case "error": case "insufficient": return C_BAD;
-            case "waiting": case "hashing": case "waitingforhash": case "completing": return C_WARN;
+            case "completed": return C_ACCENT;
+            case "erroneous": case "insufficient_disk": return C_BAD;
+            case "waiting": case "hashing": case "allocating": return C_WARN;
             default: return C_DIM;
         }
     }
@@ -501,117 +495,98 @@ public class MainActivity extends Activity {
     private static final String[] PRIO_LABELS = {"Auto", "Bassa", "Normale", "Alta"};
 
     private static String prioLabel(JSONObject d) {
-        String p = d.optString("downPriority");
+        String p = d.optString("priority");
         String l = p;
-        switch (p) {
-            case "veryLow": l = "Molto bassa"; break;
-            case "low": l = "Bassa"; break;
-            case "normal": l = "Normale"; break;
-            case "high": l = "Alta"; break;
-            case "veryHigh": l = "Molto alta"; break;
-            case "auto": l = "Auto"; break;
-        }
-        return d.optBoolean("isAutoDownPriority") && !"auto".equals(p) ? "Auto (" + l + ")" : l;
-    }
-
-    /** Short Italian verdict of eMule-Qt's fake check; "" when it has nothing to say. */
-    private static String confidenceLabel(String c) {
-        switch (c) {
-            case "spam": return "Spam";
-            case "likely_fake": return "Probabile falso";
-            case "suspect": return "Sospetto";
-            case "caution": return "Attenzione";
-            case "looks_good": return "Sembra buono";
-            case "genuine": return "Autentico";
-            default: return "";
-        }
-    }
-
-    private static int confidenceColor(String c) {
-        switch (c) {
-            case "spam": case "likely_fake": return C_BAD;
-            case "suspect": case "caution": return C_WARN;
-            case "looks_good": case "genuine": return C_OK;
-            default: return C_DIM;
-        }
+        for (int i = 0; i < PRIO_VALUES.length; i++) if (PRIO_VALUES[i].equals(p)) l = PRIO_LABELS[i];
+        return d.optBoolean("priority_auto") ? "Auto (" + l + ")" : l;
     }
 
     private View bindDownload(JSONObject d, View convert) {
         Row row = convert instanceof Row ? (Row) convert : new Row(this, true);
-        String st = dlState(d);
-        double pct = d.optDouble("percentCompleted", 0);
+        String st = d.optString("status");
+        JSONObject prog = d.optJSONObject("progress");
+        double pct = prog != null ? prog.optDouble("percent", 0) : 0;
         if (Double.isNaN(pct)) pct = 0;
-        row.title.setText(d.optString("fileName"));
+        JSONObject src = d.optJSONObject("sources");
+        row.title.setText(d.optString("name"));
         row.bar.setProgress((int) Math.round(pct * 10));
         StringBuilder sb = new StringBuilder();
-        long size = d.optLong("fileSize"), done = d.optLong("completedSize");
         sb.append(String.format(Locale.ITALY, "%.1f%%", pct)).append(" · ")
-          .append(fmtBytes(done)).append(" / ").append(fmtBytes(size));
-        long speed = d.optLong("datarate");
+          .append(fmtBytes(d.optLong("completed_bytes"))).append(" / ").append(fmtBytes(d.optLong("size_bytes")));
+        long speed = d.optLong("speed_bytes_per_second");
         if (speed > 0) sb.append(" · ").append(fmtBytes(speed)).append("/s");
-        if (!"complete".equals(st))
-            sb.append(" · ").append(d.optInt("transferringSrcCount")).append("/").append(d.optInt("sourceCount")).append(" fonti");
-        if (speed > 0 && size > done) sb.append(" · ").append(fmtDuration((size - done) / speed));
+        if (src != null && !"completed".equals(st))
+            sb.append(" · ").append(src.optInt("transferring")).append("/").append(src.optInt("total")).append(" fonti");
+        long rem = d.optLong("remaining_seconds", -1);
+        if (speed > 0 && rem > 0) sb.append(" · ").append(fmtDuration(rem));
         row.info.setText(sb);
-        String conf = confidenceLabel(d.optString("confidence"));
-        boolean bad = d.optInt("fakeScore") >= 50;
-        row.state.setText(statusLabel(st) + "  ·  priorità " + prioLabel(d) + (bad && !conf.isEmpty() ? "  ·  " + conf : ""));
-        row.state.setTextColor(bad ? confidenceColor(d.optString("confidence")) : statusColor(st));
+        row.state.setText(statusLabel(st) + "  ·  priorità " + prioLabel(d));
+        row.state.setTextColor(statusColor(st));
         return row;
     }
 
     private void downloadActions(JSONObject d) {
-        String hash = d.optString("hash"), st = dlState(d);
-        boolean completed = "complete".equals(st);
+        String hash = d.optString("hash"), st = d.optString("status");
+        boolean completed = "completed".equals(st);
         List<String> labels = new ArrayList<>();
         List<Runnable> acts = new ArrayList<>();
         if (!completed) {
             if ("paused".equals(st) || "stopped".equals(st)) {
                 labels.add("▶  Riprendi");
-                acts.add(() -> downloadCall(hash, "resume"));
+                acts.add(() -> patchDownload(hash, "action", "resume"));
             } else {
                 labels.add("⏸  Pausa");
-                acts.add(() -> downloadCall(hash, "pause"));
-                labels.add("⏹  Ferma (lascia le fonti)");
-                acts.add(() -> downloadCall(hash, "stop"));
+                acts.add(() -> patchDownload(hash, "action", "pause"));
             }
             labels.add("⇅  Priorità…");
             acts.add(() -> new AlertDialog.Builder(this).setTitle("Priorità")
-                    .setItems(PRIO_LABELS, (dd, w) -> bg(() -> api.patch("downloads/" + hash,
-                                    new JSONObject().put("priority", PRIO_VALUES[w])),
-                            r -> refreshDownloads(), this::toastErr)).show());
+                    .setItems(PRIO_LABELS, (dd, w) -> patchDownload(hash, "priority", PRIO_VALUES[w])).show());
             labels.add("✕  Annulla download");
-            acts.add(() -> cancelDownload(d));
+            acts.add(() -> deleteDownload(hash));
         } else {
             labels.add("✓  Rimuovi dalla lista");
-            acts.add(() -> bg(() -> api.post("downloads/clear-completed",
-                            new JSONObject().put("hashes", new JSONArray().put(hash))),
+            acts.add(() -> bg(() -> api.post("downloads_clear_completed", new JSONObject().put("hash", hash)),
                     r -> refreshDownloads(), this::toastErr));
+            labels.add("🗑  Elimina file dal disco");
+            acts.add(() -> deleteDownload(hash));
         }
         labels.add("ⓘ  Copia link ed2k");
         acts.add(() -> {
-            String link = "ed2k://|file|" + d.optString("fileName").replace("|", "_") + "|" + d.optLong("fileSize") + "|" + hash + "|/";
+            String link = d.optString("ed2k_link");
+            if (link.isEmpty()) link = "ed2k://|file|" + d.optString("name").replace("|", "_") + "|" + d.optLong("size_bytes") + "|" + hash + "|/";
             android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
             cm.setPrimaryClip(android.content.ClipData.newPlainText("ed2k", link));
             toast("Link copiato");
         });
         new AlertDialog.Builder(this)
-                .setTitle(d.optString("fileName"))
+                .setTitle(d.optString("name"))
                 .setItems(labels.toArray(new String[0]), (dd, w) -> acts.get(w).run())
                 .show();
     }
 
-    private void downloadCall(String hash, String action) {
-        bg(() -> api.post("downloads/" + hash + "/" + action, null), r -> refreshDownloads(), this::toastErr);
+    private void patchDownload(String hash, String key, String value) {
+        bg(() -> api.patch("downloads/" + hash, new JSONObject().put(key, value)),
+                r -> refreshDownloads(), this::toastErr);
     }
 
-    private void cancelDownload(JSONObject d) {
-        new AlertDialog.Builder(this)
-                .setMessage("Annullare il download?\nLa parte già scaricata viene cancellata.\n\n" + d.optString("fileName"))
-                .setPositiveButton("Annulla download", (dd, w) ->
-                        bg(() -> api.post("downloads/" + d.optString("hash") + "/cancel", new JSONObject().put("confirm", true)),
-                                r -> { toast("Download annullato"); refreshDownloads(); }, this::toastErr))
-                .setNegativeButton("No", null).show();
+    private void deleteDownload(String hash) {
+        // The API wants a snapshot of exactly what is being deleted.
+        bg(() -> api.get("downloads/" + hash), f -> {
+            JSONObject target = new JSONObject();
+            try {
+                target.put("ecid", f.opt("ecid")).put("name", f.optString("name"))
+                      .put("directory", f.opt("directory")).put("status", f.optString("status"));
+            } catch (Exception ignored) { }
+            boolean done = "completed".equals(f.optString("status"));
+            String q = done
+                    ? "Eliminare DAL DISCO il file?\n\n" + f.optString("name") + "\n" + f.optString("directory")
+                    : "Annullare il download?\n\n" + f.optString("name");
+            new AlertDialog.Builder(this).setMessage(q)
+                    .setPositiveButton(done ? "Elimina" : "Annulla download", (dd, w) ->
+                            bg(() -> api.delete("downloads/" + hash, new JSONObject().put("confirmed_target", target)),
+                                    r -> { toast("Fatto"); refreshDownloads(); }, this::toastErr))
+                    .setNegativeButton("No", null).show();
+        }, this::toastErr);
     }
 
     private static final Pattern LINK_RE = Pattern.compile(
@@ -650,48 +625,23 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Annulla", null).show();
     }
 
-    /**
-     * Sends each link where eMule-Qt wants it: ed2k file links to the download queue,
-     * magnet links to the torrents, ed2k server links to the server list.
-     */
     private void addLinks(List<String> links) {
-        bg(() -> {
-            int ok = 0;
-            List<String> errors = new ArrayList<>();
-            List<String> files = new ArrayList<>();
-            for (String l : links) {
-                String low = l.toLowerCase(Locale.ROOT);
-                try {
-                    if (low.startsWith("magnet:")) {
-                        api.post("torrents", new JSONObject().put("magnet", l));
-                        ok++;
-                    } else if (low.startsWith("ed2k://|server|")) {
-                        String[] p = l.split("\\|");
-                        api.post("servers", new JSONObject().put("address", p[2]).put("port", Integer.parseInt(p[3])));
-                        ok++;
-                    } else if (low.startsWith("ed2k://|serverlist|")) {
-                        api.post("servers/import", new JSONObject().put("url", l.split("\\|")[2]));
-                        ok++;
-                    } else {
-                        files.add(l);
-                    }
-                } catch (Exception e) {
-                    errors.add(e.getMessage());
+        bg(() -> api.post("downloads", new JSONObject().put("links", new JSONArray(links))), r -> {
+            JSONArray res = r.optJSONArray("results");
+            int failed = 0;
+            String msg = "";
+            if (res != null) for (int i = 0; i < res.length(); i++) {
+                JSONObject it = res.optJSONObject(i);
+                if (it != null && !it.optBoolean("ok", true)) {
+                    failed++;
+                    JSONObject er = it.optJSONObject("error");
+                    if (er != null) msg = er.optString("message", er.optString("code"));
                 }
             }
-            for (int i = 0; i < files.size(); i += 100) {
-                List<String> chunk = files.subList(i, Math.min(files.size(), i + 100));
-                try {
-                    api.post("downloads", new JSONObject().put("links", new JSONArray(chunk)));
-                    ok += chunk.size();
-                } catch (Exception e) {
-                    errors.add(e.getMessage());
-                }
-            }
-            if (ok == 0 && !errors.isEmpty()) throw new Exception(errors.get(0));
-            return errors.isEmpty() ? (ok == 1 ? "Link aggiunto" : ok + " link aggiunti")
-                    : ok + " aggiunti, " + errors.size() + " rifiutati: " + errors.get(0);
-        }, msg -> { toast(msg); refreshDownloads(); }, this::toastErr);
+            if (failed > 0) toast(failed + " di " + links.size() + " link rifiutati: " + msg);
+            else toast(links.size() == 1 ? "Link aggiunto" : links.size() + " link aggiunti");
+            refreshDownloads();
+        }, this::toastErr);
     }
 
     private void collectLinks(Intent in) {
@@ -727,23 +677,22 @@ public class MainActivity extends Activity {
         row.addView(q, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         Spinner type = new Spinner(this);
         ArrayAdapter<String> ta = new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
-                new String[]{"Automatica", "Server", "Globale", "Kad"});
+                new String[]{"Tutto", "Globale", "Locale", "Kad"});
         type.setAdapter(ta);
         row.addView(type);
         box.addView(row);
 
         LinearLayout row2 = new LinearLayout(this);
         Spinner ftype = new Spinner(this);
-        final String[] fvals = {"", "Audio", "Video", "Image", "Doc", "Pro", "Arc", "Iso"};
+        final String[] fvals = {"", "audio", "video", "picture", "text", "program", "archive", "disc_image"};
         ftype.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
-                new String[]{"Qualsiasi tipo", "Audio", "Video", "Immagini", "Documenti", "Programmi", "Archivi", "Immagini disco"}));
+                new String[]{"Qualsiasi tipo", "Audio", "Video", "Immagini", "Testi", "Programmi", "Archivi", "Immagini disco"}));
         row2.addView(ftype, lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         Button go = button("Cerca", null);
         Button stop = button("Stop", v -> {
             if (searchId == 0) return;
             long id = searchId;
-            searchId = 0; // keep the rows already shown
-            bg(() -> api.delete("search/" + id, null), r -> searchInfo.setText("Ricerca fermata · " + results.size() + " risultati"), this::toastErr);
+            bg(() -> api.post("search/" + id + "/stop", null), r -> searchInfo.setText("Ricerca fermata · " + results.size() + " risultati"), this::toastErr);
         });
         row2.addView(go);
         row2.addView(stop);
@@ -759,7 +708,7 @@ public class MainActivity extends Activity {
         lv.setOnItemClickListener((p, v, pos, id) -> resultActions(results.get(pos)));
         box.addView(lv, lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
 
-        final String[] tvals = {"automatic", "ed2kServer", "ed2kGlobal", "kad"};
+        final String[] tvals = {"all", "global", "local", "kad"};
         View.OnClickListener start = v -> {
             String query = q.getText().toString().trim();
             if (query.isEmpty()) return;
@@ -771,18 +720,19 @@ public class MainActivity extends Activity {
             searchInfo.setText("Avvio ricerca…");
             JSONObject body = new JSONObject();
             try {
-                body.put("expression", query).put("type", tvals[type.getSelectedItemPosition()]);
+                body.put("query", query).put("type", tvals[type.getSelectedItemPosition()]);
                 String ft = fvals[ftype.getSelectedItemPosition()];
-                if (!ft.isEmpty()) body.put("fileType", ft);
+                if (!ft.isEmpty()) body.put("file_type", ft);
             } catch (Exception ignored) { }
+            searchBody = "kad".equals(tvals[type.getSelectedItemPosition()]) ? null : body;
+            searchRetried = false;
             bg(() -> {
                 if (old != 0) try { api.delete("search/" + old, null); } catch (Exception ignored) { }
                 return api.post("search", body);
             }, r -> {
-                searchId = r.optLong("searchID");
+                searchId = r.optLong("search_id");
                 searchStarted = System.currentTimeMillis();
-                searchInfo.setText("queued".equals(r.optString("state"))
-                        ? "In coda: parte appena una rete è connessa…" : "Ricerca in corso…");
+                searchInfo.setText("Ricerca in corso…");
                 refreshResults();
             }, e -> { searchInfo.setText(""); toastErr(e); });
         };
@@ -803,100 +753,147 @@ public class MainActivity extends Activity {
         im.hideSoftInputFromWindow(v.getWindowToken(), 0);
     }
 
-    /** Last state seen for the current search; a finished one is not polled again. */
-    private String searchState = "";
-
     private void refreshResults() {
         if (srBusy || searchId == 0) return;
         srBusy = true;
         final long id = searchId;
-        bg(() -> api.get("search/" + id + "/results?limit=1000"), r -> {
+        bg(() -> api.get("search/" + id + "/results?limit=" + LIMIT_ALL), r -> {
             srBusy = false;
             if (id != searchId) return;
-            JSONArray a = r.optJSONArray("items");
+            JSONArray a = r.optJSONArray("results");
+            if (a == null) a = r.optJSONArray("search_results");
             List<JSONObject> list = new ArrayList<>();
             if (a != null) for (int i = 0; i < a.length(); i++) list.add(a.optJSONObject(i));
+            Collections.sort(list, (x, y) -> Integer.compare(srcTotal(y), srcTotal(x)));
             results.clear();
-            results.addAll(list); // already sorted by sources, best first
+            results.addAll(list);
             resultsAdapter.notifyDataSetChanged();
             long secs = (System.currentTimeMillis() - searchStarted) / 1000;
-            searchState = r.optString("state");
-            String state;
-            switch (searchState) {
-                case "queued": state = "in coda"; break;
-                case "running": state = "in corso · " + secs + " s"; break;
-                case "finished": state = "terminata"; break;
-                case "failed": state = "non riuscita"; break;
-                default: state = secs + " s";
+            JSONObject pr = r.optJSONObject("progress");
+            String state = pr == null ? "" : ("running".equals(pr.optString("state"))
+                    ? "in corso " + pr.optInt("percent") + "%" : "terminata");
+            if (list.isEmpty() && pr != null && !"running".equals(pr.optString("state"))
+                    && searchBody != null && !searchRetried) {
+                retryOnOtherServer();
+                return;
             }
             int total = r.optInt("total", list.size());
-            String count = list.size() + " risultati" + (total > list.size() ? " (" + total + " totali)" : "");
-            searchInfo.setText(count + " · " + state + (list.isEmpty() ? "" : " — tocca un risultato per scaricarlo"));
-            if ("finished".equals(searchState) || "failed".equals(searchState)) {
-                // Nothing more will come: stop polling but keep the id for "Scarica".
-                finishedSearch = id;
-            }
+            if (total > list.size()) state += " (" + total + " totali)";
+            searchInfo.setText(list.size() + " risultati" + (state.isEmpty() ? " · " + secs + " s" : " · " + state)
+                    + " — tocca un risultato per scaricarlo");
         }, e -> { srBusy = false; searchInfo.setText("Errore: " + e.getMessage()); });
     }
 
-    /** Id of a search whose results are final: still valid for downloads, no longer polled. */
-    private long finishedSearch = 0;
+    /**
+     * An eD2k search that ends with no results usually means the server has stopped answering
+     * searches on a connection that has been up for hours, while aMule still reports it as
+     * connected. Switch to another server (as one would do by hand) and repeat the search once.
+     */
+    private void retryOnOtherServer() {
+        searchRetried = true;
+        final long old = searchId;
+        final JSONObject body = searchBody;
+        searchId = 0;
+        searchInfo.setText("Nessun risultato: cambio server e riprovo…");
+        bg(() -> {
+            try { api.delete("search/" + old, null); } catch (Exception ignored) { }
+            JSONObject e = api.get("status").optJSONObject("ed2k");
+            String curIp = e == null ? "" : ipv4(e.optString("server_ip"));
+            int curPort = e == null ? 0 : e.optInt("server_port");
+            JSONArray a = api.get("servers?limit=" + LIMIT_ALL).optJSONArray("servers");
+            JSONObject best = null;
+            if (a != null) for (int i = 0; i < a.length(); i++) {
+                JSONObject s = a.optJSONObject(i);
+                if (s == null) continue;
+                if (ipv4(s.optString("address")).equals(curIp) && s.optInt("port") == curPort) continue;
+                if (best == null
+                        || (s.optInt("failed_count") == 0) && best.optInt("failed_count") > 0
+                        || (s.optInt("failed_count") == 0) == (best.optInt("failed_count") == 0)
+                           && s.optLong("user_count") > best.optLong("user_count"))
+                    best = s;
+            }
+            if (best == null) throw new Exception("nessun altro server in elenco");
+            api.post("servers/" + best.optLong("ecid") + "/connect", null);
+            long until = System.currentTimeMillis() + 40000;
+            while (true) {
+                Thread.sleep(1500);
+                JSONObject st = api.get("status").optJSONObject("ed2k");
+                if (st != null && "connected".equals(st.optString("state"))
+                        && !(ipv4(st.optString("server_ip")).equals(curIp) && st.optInt("server_port") == curPort))
+                    break;
+                if (System.currentTimeMillis() > until) throw new Exception("il nuovo server non risponde");
+            }
+            return api.post("search", body);
+        }, r -> {
+            if (searchBody != body) return; // a new search was started meanwhile
+            searchId = r.optLong("search_id");
+            searchStarted = System.currentTimeMillis();
+            searchInfo.setText("Ricerca in corso sul nuovo server…");
+            refreshResults();
+        }, ex -> {
+            if (searchBody != body) return;
+            searchInfo.setText("0 risultati · cambio server non riuscito: " + ex.getMessage());
+        });
+    }
 
     private static String fileTypeLabel(String t) {
         switch (t) {
-            case "torrent": return "Torrent";
-            case "nzb": return "Usenet";
-            case "web": return "Web";
-            case "container": return "Contenitore";
-            case "ed3k": return "ed3k";
+            case "audio": return "Audio";
+            case "video": return "Video";
+            case "picture": return "Immagine";
+            case "text": return "Testo";
+            case "program": return "Programma";
+            case "archive": return "Archivio";
+            case "disc_image": return "Immagine disco";
             default: return t;
         }
     }
 
+    private static int srcTotal(JSONObject r) {
+        JSONObject s = r.optJSONObject("sources");
+        return s != null ? s.optInt("total") : r.optInt("sources");
+    }
+
     private View bindResult(JSONObject r, View convert) {
         Row row = convert instanceof Row ? (Row) convert : new Row(this, false);
-        row.title.setText(r.optString("fileName"));
-        StringBuilder sb = new StringBuilder(fmtBytes(r.optLong("fileSize")));
-        sb.append(" · ").append(r.optInt("sourceCount")).append(" fonti");
-        int complete = r.optInt("completeSourceCount");
-        if (complete > 0) sb.append(" (").append(complete).append(" complete)");
-        String mk = r.optString("metaKind");
-        if (!mk.isEmpty()) sb.append(" · ").append(fileTypeLabel(mk));
-        if (r.optBoolean("isKadResult")) sb.append(" · Kad");
+        row.title.setText(r.optString("name"));
+        JSONObject s = r.optJSONObject("sources");
+        StringBuilder sb = new StringBuilder(fmtBytes(r.optLong("size_bytes")));
+        if (s != null) {
+            sb.append(" · ").append(s.optInt("total")).append(" fonti");
+            if (s.has("complete")) sb.append(" (").append(s.optInt("complete")).append(" complete)");
+        } else sb.append(" · ").append(r.optInt("sources")).append(" fonti");
+        String ft = r.optString("file_type");
+        if (!ft.isEmpty()) sb.append(" · ").append(fileTypeLabel(ft));
         row.info.setText(sb);
-        String c = r.optString("confidence");
-        String label = confidenceLabel(c);
-        if (r.optBoolean("seenBefore")) label = label.isEmpty() ? "Già visto" : label + " · già visto";
-        row.state.setVisibility(label.isEmpty() ? View.GONE : View.VISIBLE);
-        row.state.setText(label);
-        row.state.setTextColor(confidenceColor(c));
+        String st = r.optString("status");
+        boolean have = r.optBoolean("already_downloaded") || "downloading".equals(st) || "queued".equals(st);
+        row.state.setVisibility(have || !st.isEmpty() && !"new".equals(st) ? View.VISIBLE : View.GONE);
+        row.state.setText(r.optBoolean("already_downloaded") ? "Già scaricato" : statusLabel(st));
+        row.state.setTextColor(have ? C_OK : C_DIM);
         return row;
     }
 
     private void resultActions(JSONObject r) {
         String hash = r.optString("hash");
-        long id = searchId != 0 ? searchId : finishedSearch;
-        StringBuilder msg = new StringBuilder(fmtBytes(r.optLong("fileSize")) + " · " + r.optInt("sourceCount") + " fonti");
-        String conf = confidenceLabel(r.optString("confidence"));
-        if (!conf.isEmpty()) msg.append("\nGiudizio: ").append(conf);
-        JSONArray why = r.optJSONArray("fakeReasons");
-        if (why != null && why.length() > 0) {
-            List<String> w = new ArrayList<>();
-            for (int i = 0; i < why.length(); i++) w.add(why.optString(i).replace('_', ' '));
-            msg.append(" (").append(TextUtils.join(", ", w)).append(")");
-        }
         new AlertDialog.Builder(this)
-                .setTitle(r.optString("fileName"))
-                .setMessage(msg)
-                .setPositiveButton("Scarica", (d, w) -> {
-                    if (id == 0) { toast("Ricerca non più disponibile: ripetila"); return; }
-                    bg(() -> api.post("search/" + id + "/download", new JSONObject().put("hash", hash)),
-                            x -> { toast("Aggiunto ai download"); refreshDownloads(); }, this::toastErr);
-                })
+                .setTitle(r.optString("name"))
+                .setMessage(fmtBytes(r.optLong("size_bytes")) + " · " + srcTotal(r) + " fonti")
+                .setPositiveButton("Scarica", (d, w) -> bg(
+                        () -> api.post("search/results/" + hash + "/download", new JSONObject().put("category_index", 0)),
+                        x -> { toast("Aggiunto ai download"); refreshResults(); }, this::toastErr))
                 .setNegativeButton("Annulla", null).show();
     }
 
     // ------------------------------------------------------------------ servers tab
+
+    private static final String[] SRV_PRIO_VALUES = {"low", "normal", "high"};
+    private static final String[] SRV_PRIO_LABELS = {"Bassa", "Normale", "Alta"};
+
+    private static String srvPrioLabel(String p) {
+        for (int i = 0; i < SRV_PRIO_VALUES.length; i++) if (SRV_PRIO_VALUES[i].equals(p)) return SRV_PRIO_LABELS[i];
+        return p;
+    }
 
     private View buildServers() {
         LinearLayout box = new LinearLayout(this);
@@ -905,11 +902,12 @@ public class MainActivity extends Activity {
         bar.setPadding(dp(6), dp(4), dp(6), 0);
         bar.addView(button("+ Aggiungi server", v -> addServerDialog()), lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         bar.addView(button("Connetti al migliore", v -> {
-            boolean up = ed2kUp();
-            Runnable go = () -> bg(() -> api.post("connection/connect", null),
+            JSONObject e = lastStatus == null ? null : lastStatus.optJSONObject("ed2k");
+            boolean up = e != null && !"disconnected".equals(e.optString("state"));
+            Runnable go = () -> bg(() -> api.post("networks/connect", new JSONObject().put("network", "ed2k")),
                     r -> toast("Connessione…"), this::toastErr);
             if (!up) { go.run(); return; }
-            bg(() -> api.post("connection/disconnect", null),
+            bg(() -> api.post("networks/disconnect", new JSONObject().put("network", "ed2k")),
                     r -> ui.postDelayed(go, 1000), this::toastErr);
         }), lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         box.addView(bar);
@@ -926,44 +924,40 @@ public class MainActivity extends Activity {
         return box;
     }
 
-    private JSONObject connection() { return lastStatus == null ? null : lastStatus.optJSONObject("connection"); }
-
-    private boolean ed2kUp() {
-        JSONObject c = connection();
-        return c != null && (c.optBoolean("isConnected") || c.optBoolean("isConnecting"));
+    private static String ipv4(String v) {
+        Matcher m = Pattern.compile("\\d+\\.\\d+\\.\\d+\\.\\d+").matcher(v == null ? "" : v);
+        return m.find() ? m.group() : "";
     }
 
     private boolean isCurrentServer(JSONObject s) {
-        JSONObject c = connection();
-        if (c == null || !c.optBoolean("isConnected")) return false;
-        JSONObject cur = c.optJSONObject("currentServer");
-        if (cur == null) return false;
-        String a = cur.optString("address");
-        return cur.optInt("port") == s.optInt("port")
-                && (a.equals(s.optString("address")) || a.equals(s.optString("addr")));
+        JSONObject e = lastStatus == null ? null : lastStatus.optJSONObject("ed2k");
+        if (e == null || !"connected".equals(e.optString("state"))) return false;
+        String ip = ipv4(e.optString("server_ip"));
+        return !ip.isEmpty() && ip.equals(ipv4(s.optString("address"))) && e.optInt("server_port") == s.optInt("port");
     }
 
     private void refreshServers() {
         if (svBusy || !mainShown) return;
         svBusy = true;
-        bg(() -> api.listAll("servers", ""), a -> {
+        bg(() -> api.get("servers?limit=" + LIMIT_ALL), r -> {
             svBusy = false;
+            JSONArray a = r.optJSONArray("servers");
             List<JSONObject> list = new ArrayList<>();
-            for (int i = 0; i < a.length(); i++) list.add(a.optJSONObject(i));
+            if (a != null) for (int i = 0; i < a.length(); i++) list.add(a.optJSONObject(i));
             Collections.sort(list, (x, y) -> {
                 int c = Boolean.compare(isCurrentServer(y), isCurrentServer(x));
-                return c != 0 ? c : Long.compare(y.optLong("users"), x.optLong("users"));
+                return c != 0 ? c : Long.compare(y.optLong("user_count"), x.optLong("user_count"));
             });
             servers.clear();
             servers.addAll(list);
             serversAdapter.notifyDataSetChanged();
-            serversInfo.setText(list.size() + " server — tocca un server per connetterti o rimuoverlo");
+            serversInfo.setText(list.size() + " server — tocca un server per connetterti, cambiarlo o rimuoverlo");
         }, e -> { svBusy = false; serversInfo.setText("Errore: " + e.getMessage()); });
     }
 
-    private static String serverAddr(JSONObject s) {
+    private String serverAddr(JSONObject s) {
         String a = s.optString("address");
-        return (a.contains(":") ? "[" + a + "]" : a) + ":" + s.optInt("port");
+        return a.contains(":") ? a : a + ":" + s.optInt("port");
     }
 
     private View bindServer(JSONObject s, View convert) {
@@ -973,40 +967,57 @@ public class MainActivity extends Activity {
         row.title.setText((cur ? "● " : "") + (name.isEmpty() ? serverAddr(s) : name));
         row.title.setTextColor(cur ? C_OK : Color.WHITE);
         StringBuilder sb = new StringBuilder(serverAddr(s));
-        String ver = s.optString("version");
-        if (!ver.isEmpty()) sb.append(" · ").append(ver);
-        sb.append("\n").append(fmtInt(s.optLong("users"))).append(" utenti · ")
-          .append(fmtInt(s.optLong("files"))).append(" file");
-        int ping = s.optInt("ping");
+        String cc = s.optString("country_code");
+        if (!cc.isEmpty()) sb.append(" (").append(cc.toUpperCase(Locale.ROOT)).append(")");
+        sb.append("\n").append(fmtInt(s.optLong("user_count"))).append(" utenti · ")
+          .append(fmtInt(s.optLong("file_count"))).append(" file");
+        int ping = s.optInt("ping_ms");
         if (ping > 0) sb.append(" · ").append(ping).append(" ms");
         row.info.setText(sb);
         StringBuilder st = new StringBuilder();
-        if (cur) st.append("Connesso");
-        if (s.optBoolean("isStatic")) st.append(st.length() > 0 ? " · " : "").append("statico");
-        if (s.optBoolean("disabled")) st.append(st.length() > 0 ? " · " : "").append("disattivato");
-        int failed = s.optInt("failedCount");
-        if (failed > 0) st.append(st.length() > 0 ? " · " : "").append(failed).append(" tentativi falliti");
-        String desc = s.optString("description");
-        if (!desc.isEmpty()) st.append(st.length() > 0 ? " · " : "").append(desc);
-        row.state.setVisibility(st.length() > 0 ? View.VISIBLE : View.GONE);
+        if (cur) st.append("Connesso · ");
+        st.append("priorità ").append(srvPrioLabel(s.optString("priority")));
+        if (s.optBoolean("permanent")) st.append(" · statico");
+        int failed = s.optInt("failed_count");
+        if (failed > 0) st.append(" · ").append(failed).append(" tentativi falliti");
+        row.state.setVisibility(View.VISIBLE);
         row.state.setText(st);
-        row.state.setTextColor(cur ? C_OK : failed > 0 || s.optBoolean("disabled") ? C_WARN : C_DIM);
+        row.state.setTextColor(cur ? C_OK : failed > 0 ? C_WARN : C_DIM);
         return row;
     }
 
     private void serverActions(JSONObject s) {
-        String path = "servers/" + Api.seg(s.optString("address")) + "/" + s.optInt("port");
+        long ecid = s.optLong("ecid");
+        boolean perm = s.optBoolean("permanent");
+        String desc = s.optString("description");
         String title = s.optString("name").isEmpty() ? serverAddr(s) : s.optString("name");
-        String[] items = {"⇄  Connetti a questo server", "✕  Rimuovi server"};
-        new AlertDialog.Builder(this).setTitle(title).setItems(items, (d, w) -> {
-            if (w == 0) {
-                bg(() -> api.post(path + "/connect", null),
-                        r -> toast("Connessione a " + title + "…"), this::toastErr);
-            } else {
-                new AlertDialog.Builder(this).setMessage("Rimuovere il server " + title + " (" + serverAddr(s) + ")?")
-                        .setPositiveButton("Rimuovi", (dd, i) -> bg(() -> api.delete(path, null),
-                                r -> { toast("Server rimosso"); refreshServers(); }, this::toastErr))
-                        .setNegativeButton("Annulla", null).show();
+        String[] items = {
+                "⇄  Connetti a questo server",
+                "⇅  Priorità… (ora " + srvPrioLabel(s.optString("priority")) + ")",
+                perm ? "☆  Rendi non statico" : "★  Rendi statico (non viene mai rimosso)",
+                "✕  Rimuovi server"};
+        AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle(title + (desc.isEmpty() ? "" : "\n" + desc));
+        b.setItems(items, (d, w) -> {
+            switch (w) {
+                case 0:
+                    bg(() -> api.post("servers/" + ecid + "/connect", null),
+                            r -> toast("Connessione a " + title + "…"), this::toastErr);
+                    break;
+                case 1:
+                    new AlertDialog.Builder(this).setTitle("Priorità server").setItems(SRV_PRIO_LABELS, (dd, i) ->
+                            bg(() -> api.patch("servers/" + ecid, new JSONObject().put("priority", SRV_PRIO_VALUES[i])),
+                                    r -> refreshServers(), this::toastErr)).show();
+                    break;
+                case 2:
+                    bg(() -> api.patch("servers/" + ecid, new JSONObject().put("permanent", !perm)),
+                            r -> refreshServers(), this::toastErr);
+                    break;
+                case 3:
+                    new AlertDialog.Builder(this).setMessage("Rimuovere il server " + title + " (" + serverAddr(s) + ")?")
+                            .setPositiveButton("Rimuovi", (dd, i) -> bg(() -> api.delete("servers/" + ecid, null),
+                                    r -> { toast("Server rimosso"); refreshServers(); }, this::toastErr))
+                            .setNegativeButton("Annulla", null).show();
+                    break;
             }
         }).show();
     }
@@ -1021,13 +1032,9 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("Aggiungi server eD2k").setView(f)
                 .setPositiveButton("Aggiungi", (d, w) -> {
                     String a = addr.getText().toString().trim(), n = name.getText().toString().trim();
-                    int colon = a.lastIndexOf(':');
-                    int port;
-                    try { port = Integer.parseInt(a.substring(colon + 1)); } catch (Exception e) { port = 0; }
-                    if (colon <= 0 || port <= 0) { toast("Inserisci IP:porta"); return; }
-                    String host = a.substring(0, colon).replace("[", "").replace("]", "");
+                    if (a.isEmpty()) { toast("Inserisci IP:porta"); return; }
                     JSONObject body = new JSONObject();
-                    try { body.put("address", host).put("port", port); if (!n.isEmpty()) body.put("name", n); } catch (Exception ignored) { }
+                    try { body.put("address", a); if (!n.isEmpty()) body.put("name", n); } catch (Exception ignored) { }
                     bg(() -> api.post("servers", body), r -> { toast("Server aggiunto"); refreshServers(); }, this::toastErr);
                 })
                 .setNegativeButton("Annulla", null).show();
@@ -1064,7 +1071,7 @@ public class MainActivity extends Activity {
             if (on) { LiveService.startIfWanted(this); askBatteryExemption(true); } else LiveService.stop(this);
         });
         box.addView(live, lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 0));
-        box.addView(text("Connessione sempre aperta (pochi KB: arrivano solo gli avvisi) con notifica fissa. Spento: controllo ogni 15 minuti.", 12, C_DIM));
+        box.addView(text("Connessione sempre aperta (10–15 MB/giorno mentre scarichi) con notifica fissa. Spento: controllo ogni 15 minuti.", 12, C_DIM));
         {
             batteryBtn = button("Escludi dal risparmio batteria (consigliato)", v -> {
                 try {
@@ -1097,9 +1104,10 @@ public class MainActivity extends Activity {
             DownloadWatcher.post(this, 1, "Download completato", "Esempio.di.file.mkv (1,4 GB) — le notifiche funzionano");
         }), lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         bottomRow.addView(button("Cambia server / esci", v -> new AlertDialog.Builder(this)
-                .setMessage("Disconnettere l'app da " + api.getBase() + "?\nLa chiave API salvata viene cancellata.")
+                .setMessage("Disconnettere l'app da " + api.getBase() + "?")
                 .setPositiveButton("Esci", (d, w) -> {
-                    prefs.edit().remove("apikey").apply();
+                    io.execute(() -> { try { api.post("auth/logout", null); } catch (Exception ignored) { } });
+                    prefs.edit().remove("password").apply();
                     DownloadWatcher.cancel(this);
                     LiveService.stop(this);
                     showLogin(null);
@@ -1110,30 +1118,17 @@ public class MainActivity extends Activity {
     }
 
     private void toggleNetwork(String net) {
-        boolean up;
-        String path;
-        if ("kad".equals(net)) {
-            JSONObject k = lastStatus == null ? null : lastStatus.optJSONObject("kad");
-            up = k != null && k.optBoolean("running");
-            path = up ? "kad/stop" : "kad/start";
-        } else {
-            up = ed2kUp();
-            path = up ? "connection/disconnect" : "connection/connect";
-        }
-        bg(() -> api.post(path, null),
+        JSONObject n = lastStatus == null ? null : lastStatus.optJSONObject(net);
+        String st = n == null ? "disconnected" : n.optString("state");
+        boolean up = "connected".equals(st) || "connecting".equals(st);
+        bg(() -> api.post("networks/" + (up ? "disconnect" : "connect"), new JSONObject().put("network", net)),
                 r -> { toast(up ? "Disconnessione…" : "Connessione…"); refreshStatus(); }, this::toastErr);
     }
 
-    /** One status = /snapshot (rates, counters) + /connection (server) + /kad (network size). */
     private void refreshStatus() {
         if (stBusy || !mainShown) return;
         stBusy = true;
-        bg(() -> {
-            JSONObject s = api.get("snapshot");
-            s.put("connection", api.get("connection"));
-            s.put("kadInfo", api.get("kad"));
-            return s;
-        }, s -> {
+        bg(() -> api.get("status"), s -> {
             stBusy = false;
             lastStatus = s;
             renderStatus();
@@ -1144,57 +1139,59 @@ public class MainActivity extends Activity {
         });
     }
 
+    private static String netState(JSONObject n) {
+        if (n == null) return "—";
+        switch (n.optString("state")) {
+            case "connected": return "Connesso";
+            case "connecting": return "Connessione…";
+            case "disabled": return "Disattivato";
+            default: return "Disconnesso";
+        }
+    }
+
     private void renderStatus() {
         JSONObject s = lastStatus;
         if (s == null || statusBar == null) return;
-        JSONObject c = s.optJSONObject("connection"), k = s.optJSONObject("kad"), ki = s.optJSONObject("kadInfo");
-        JSONObject rates = s.optJSONObject("rates");
-        long dl = rates == null ? 0 : Math.round(rates.optDouble("downKiBps", 0) * 1024);
-        long ul = rates == null ? 0 : Math.round(rates.optDouble("upKiBps", 0) * 1024);
+        JSONObject e = s.optJSONObject("ed2k"), k = s.optJSONObject("kad"), sp = s.optJSONObject("speeds");
+        long dl = sp == null ? 0 : sp.optLong("download_speed_bytes_per_second");
+        long ul = sp == null ? 0 : sp.optLong("upload_speed_bytes_per_second");
 
-        boolean eOk = c != null && c.optBoolean("isConnected");
-        String eTxt = eOk ? (c.optBoolean("isLowID") ? "Low ID" : "High ID")
-                : c != null && c.optBoolean("isConnecting") ? "Connessione…" : "Disconnesso";
-        boolean kOk = k != null && k.optBoolean("connected");
-        boolean kRun = k != null && k.optBoolean("running");
-        String kTxt = kOk ? (k.optBoolean("firewalled") ? "FW" : "OK") + (ki != null ? " · " + ki.optInt("contactCount") + " nodi" : "")
-                : kRun ? "Connessione…" : "Spento";
+        String eTxt = netState(e);
+        boolean eOk = e != null && "connected".equals(e.optString("state"));
+        if (eOk) eTxt = e.optBoolean("high_id") ? "High ID" : "Low ID";
+        String kTxt = netState(k);
+        boolean kOk = k != null && "connected".equals(k.optString("state"));
+        if (kOk && k.optBoolean("firewalled_tcp")) kTxt = "Firewalled";
+        JSONObject kNet = k == null ? null : k.optJSONObject("network");
+        if (kOk && kNet != null && kNet.has("node_count")) kTxt = (k.optBoolean("firewalled_tcp") ? "FW" : "OK") + " · " + kNet.optInt("node_count") + " nodi";
         statusBar.setText("eD2k: " + eTxt + "   Kad: " + kTxt + "    ↓ " + fmtBytes(dl) + "/s   ↑ " + fmtBytes(ul) + "/s");
         statusBar.setTextColor(eOk || kOk ? 0xFFDDE3EA : C_WARN);
 
         StringBuilder b = new StringBuilder();
-        b.append("eMule-Qt ").append(s.optString("version")).append(" su ")
-         .append(api.getBase().replaceFirst("^https?://", ""));
-        long up = s.optLong("uptimeSeconds");
-        if (up > 0) b.append("\nAttivo da ").append(fmtDuration(up));
-        if (s.optBoolean("offline") || s.optBoolean("netBlocked")) {
-            String why = s.optString("netBlockReason");
-            b.append("\n⚠ Rete bloccata").append(why.isEmpty() ? "" : ": " + why);
-        }
-        b.append("\n\neD2k: ").append(eOk ? "Connesso" : eTxt);
+        b.append("Server app: ").append(api.getBase().replaceFirst("^https?://", "")).append(api.isAdmin() ? "" : " (guest)").append("\n\n");
+        b.append("eD2k: ").append(netState(e));
         if (eOk) {
-            JSONObject cur = c.optJSONObject("currentServer");
-            String name = cur == null ? "" : cur.optString("name");
-            if (cur != null && name.isEmpty()) name = cur.optString("address") + ":" + cur.optInt("port");
-            b.append("\n  Server: ").append(name).append(c.optBoolean("isLowID") ? " (Low ID)" : " (High ID)");
+            String name = e.optString("server_name");
+            if (name.isEmpty()) name = e.optString("server_ip") + ":" + e.optString("server_port");
+            b.append("\n  Server: ").append(name).append(e.optBoolean("high_id") ? " (High ID)" : " (Low ID)");
+            JSONObject eNet = e.optJSONObject("network");
+            if (eNet != null) b.append("\n  Utenti: ").append(fmtInt(eNet.optLong("user_count")))
+                    .append(" · File: ").append(fmtInt(eNet.optLong("file_count")));
         }
-        b.append("\n\nKad: ").append(kOk ? "Connesso" : kTxt);
-        if (kOk) b.append(k.optBoolean("firewalled") ? "\n  Stato: firewalled" : "\n  Stato: OK");
-        if (ki != null && kRun) {
-            b.append("\n  Nodi: ").append(fmtInt(ki.optLong("contactCount")));
-            b.append("\n  Utenti: ").append(fmtInt(ki.optLong("users")))
-             .append(" · File: ").append(fmtInt(ki.optLong("files")));
+        b.append("\n\nKad: ").append(netState(k));
+        if (kOk) b.append(k.optBoolean("firewalled_tcp") ? "\n  Stato: OK (firewalled)" : "\n  Stato: OK");
+        if (kNet != null) {
+            b.append("\n  Nodi: ").append(fmtInt(kNet.optLong("node_count")));
+            b.append("\n  Utenti: ").append(fmtInt(kNet.optLong("user_count")))
+             .append(" · File: ").append(fmtInt(kNet.optLong("file_count")));
         }
-        JSONObject d = s.optJSONObject("downloads"), u = s.optJSONObject("uploads");
         b.append("\n\nDownload: ").append(fmtBytes(dl)).append("/s · Upload: ").append(fmtBytes(ul)).append("/s");
-        if (d != null) b.append("\n  In coda: ").append(d.optInt("total")).append(" · attivi: ").append(d.optInt("transferring"))
-                .append(" · completati: ").append(d.optInt("completed"));
-        if (u != null) b.append("\n  Upload attivi: ").append(u.optInt("active")).append(" · in attesa: ").append(u.optInt("waiting"));
-        b.append("\n  File condivisi: ").append(s.optInt("sharedFiles"));
         statusDetail.setText(b);
 
-        ed2kBtn.setText(ed2kUp() ? "Disconnetti eD2k" : "Connetti eD2k");
-        kadBtn.setText(kRun ? "Ferma Kad" : "Avvia Kad");
+        boolean eUp = e != null && ("connected".equals(e.optString("state")) || "connecting".equals(e.optString("state")));
+        boolean kUp = k != null && ("connected".equals(k.optString("state")) || "connecting".equals(k.optString("state")));
+        ed2kBtn.setText(eUp ? "Disconnetti eD2k" : "Connetti eD2k");
+        kadBtn.setText(kUp ? "Disconnetti Kad" : "Connetti Kad");
     }
 
     // ------------------------------------------------------------------ list plumbing

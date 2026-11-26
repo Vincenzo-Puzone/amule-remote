@@ -42,7 +42,7 @@ public final class DownloadWatcher {
     static List<String> newlyCompleted(Map<String, String> known, Map<String, String> current) {
         List<String> out = new ArrayList<>();
         for (Map.Entry<String, String> e : current.entrySet()) {
-            boolean doneNow = "complete".equals(e.getValue());
+            boolean doneNow = "completed".equals(e.getValue());
             String before = known.get(e.getKey());
             if (doneNow && !"1".equals(before)) out.add(e.getKey());
         }
@@ -92,19 +92,26 @@ public final class DownloadWatcher {
         }
         Map<String, String> next = new HashMap<>();
         for (Map.Entry<String, String> e : current.entrySet())
-            next.put(e.getKey(), "complete".equals(e.getValue()) ? "1" : "0");
+            next.put(e.getKey(), "completed".equals(e.getValue()) ? "1" : "0");
         if (!next.equals(known)) { state = next; save(ctx); }
     }
 
-    /** One "downloads.completed" event from /events?topics=downloads (data: hash, fileName). */
-    static synchronized void onCompleted(Context ctx, JSONObject d) {
+    /** One live event from /events?channels=downloads. */
+    static synchronized void onEvent(Context ctx, String type, JSONObject d) {
         String h = d.optString("hash");
-        if (h.isEmpty()) return;
+        if (h.isEmpty() || "download_removed".equals(type)) return;
         Map<String, String> known = load(ctx);
         if (known == null) return; // no snapshot yet: the full check on (re)connect creates it
-        if (!"1".equals(known.get(h))) {
-            notifyDone(ctx, d);
-            known.put(h, "1");
+        boolean done = "download_completed".equals(type) || "completed".equals(d.optString("status"));
+        String before = known.get(h);
+        if (done) {
+            if (!"1".equals(before)) {
+                notifyDone(ctx, d);
+                known.put(h, "1");
+                save(ctx);
+            }
+        } else if (before == null) {
+            known.put(h, "0");
             save(ctx);
         }
     }
@@ -115,14 +122,14 @@ public final class DownloadWatcher {
         if (nm.getNotificationChannel(CHANNEL) != null) return;
         NotificationChannel ch = new NotificationChannel(CHANNEL, "Download completati",
                 NotificationManager.IMPORTANCE_DEFAULT);
-        ch.setDescription("Avviso quando eMule-Qt finisce di scaricare un file");
+        ch.setDescription("Avviso quando aMule finisce di scaricare un file");
         nm.createNotificationChannel(ch);
     }
 
     static void notifyDone(Context ctx, JSONObject d) {
         if (d == null) return;
-        String name = d.optString("fileName", "");
-        long size = d.optLong("fileSize");
+        String name = d.optString("name", "");
+        long size = d.optLong("size_bytes");
         String text = (name.isEmpty() ? "Un download è terminato" : name) + (size > 0 ? " (" + MainActivity.fmtBytes(size) + ")" : "");
         post(ctx, d.optString("hash").hashCode(), "Download completato", text);
     }
