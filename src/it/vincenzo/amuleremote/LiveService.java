@@ -21,8 +21,8 @@ import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
 
 /**
- * Always-on foreground service: keeps the amuleapi event stream open
- * (/api/v1/events?channels=downloads) and notifies finished downloads instantly.
+ * Always-on foreground service: keeps the eMule-Qt event stream open
+ * (/api/v1/events?topics=downloads) and notifies finished downloads instantly.
  */
 public class LiveService extends Service {
 
@@ -42,7 +42,7 @@ public class LiveService extends Service {
 
     static boolean configured(Context ctx) {
         SharedPreferences p = ctx.getSharedPreferences("amule", MODE_PRIVATE);
-        return !p.getString("url", "").isEmpty() && !p.getString("password", "").isEmpty();
+        return !p.getString("url", "").isEmpty() && !p.getString("apikey", "").isEmpty();
     }
 
     /** Starts the service if the user wants it and the app is logged in. */
@@ -64,7 +64,7 @@ public class LiveService extends Service {
         // Always (re)post the ongoing notification with the current state: on Android 14+
         // the user can swipe it away while the service keeps running, and startForeground
         // on an already-foreground service does not bring it back by itself.
-        String text = lastText != null ? lastText : "Connessione ad aMule…";
+        String text = lastText != null ? lastText : "Connessione a eMule-Qt…";
         lastText = text;
         Notification n = buildNotification(text);
         if (Build.VERSION.SDK_INT >= 34)
@@ -98,15 +98,13 @@ public class LiveService extends Service {
         long backoff = 5000;
         while (running) {
             SharedPreferences p = getSharedPreferences("amule", MODE_PRIVATE);
-            String url = p.getString("url", ""), pw = p.getString("password", "");
-            if (url.isEmpty() || pw.isEmpty()) break;
+            String url = p.getString("url", ""), key = p.getString("apikey", "");
+            if (url.isEmpty() || key.isEmpty()) break;
             try {
                 Api api = new Api();
-                api.configure(url, pw);
-                api.login();
+                api.configure(url, key);
                 // Catch anything that finished while we were not listening.
-                JSONObject r = api.get("downloads?status=all&limit=1000000000");
-                DownloadWatcher.check(this, r.optJSONArray("downloads"));
+                DownloadWatcher.check(this, api.listAll("downloads", ""));
                 updateNotification("In ascolto: avviso appena un download finisce");
                 backoff = 5000;
                 listen(api);
@@ -127,7 +125,7 @@ public class LiveService extends Service {
 
     /** Reads the SSE stream until it breaks. */
     private void listen(Api api) throws Exception {
-        HttpURLConnection c = api.openStream("events?channels=downloads");
+        HttpURLConnection c = api.openStream("events?topics=downloads");
         current = c;
         try {
             int code = c.getResponseCode();
@@ -137,7 +135,7 @@ public class LiveService extends Service {
             StringBuilder data = new StringBuilder();
             while (running && (line = in.readLine()) != null) {
                 if (line.isEmpty()) {             // end of one event
-                    if (event != null && data.length() > 0) dispatch(event, data.toString());
+                    if (event != null) dispatch(api, event, data.length() > 0 ? data.toString() : "{}");
                     event = null;
                     data.setLength(0);
                 } else if (line.startsWith("event:")) {
@@ -153,10 +151,11 @@ public class LiveService extends Service {
         }
     }
 
-    private void dispatch(String event, String data) {
-        if (!event.startsWith("download_")) return;
+    private void dispatch(Api api, String event, String data) {
         try {
-            DownloadWatcher.onEvent(this, event, new JSONObject(data));
+            if ("downloads.completed".equals(event)) DownloadWatcher.onCompleted(this, new JSONObject(data));
+            // The gap could not be replayed: compare the whole list again.
+            else if ("sync.reset".equals(event)) DownloadWatcher.check(this, api.listAll("downloads", ""));
         } catch (Exception e) {
             Log.w(TAG, "bad event " + event + ": " + e);
         }
@@ -180,7 +179,7 @@ public class LiveService extends Service {
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
         b.setSmallIcon(R.drawable.ic_stat_download)
-         .setContentTitle("aMule Remote")
+         .setContentTitle("eMule-Qt")
          .setContentText(text)
          .setOngoing(true)
          .setShowWhen(false)
