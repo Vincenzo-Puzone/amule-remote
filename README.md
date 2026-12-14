@@ -21,3 +21,9 @@ L'APK è firmato con `~/.android/amule-remote.keystore`: **tienine una copia**,
 senza la stessa chiave gli aggiornamenti non si installano sopra la versione esistente.
 La password del keystore non è nella repo: `build.sh` la legge da `$AMULE_KS_PASS`
 oppure da `~/.android/amule-remote.keystore.pass` (salva anche questo file insieme al keystore).
+
+## Licenza
+
+Copyright (C) 2026 Vincenzo Puzone
+
+Distribuito sotto la GNU General Public License v3.0: vedi [LICENSE](LICENSE).
